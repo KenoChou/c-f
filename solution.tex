@@ -1,0 +1,339 @@
+\documentclass[UTF8,a4paper,11pt]{ctexart}
+\usepackage{geometry}
+\geometry{left=2.2cm,right=2.2cm,top=2.3cm,bottom=2.3cm}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single}
+\title{Problem A. Multi-Agent Collaboration Routing\\题解与启发式设计}
+\author{KenoChou}
+\date{ICPC 2026 Online Challenge 2}
+
+\begin{document}
+\maketitle
+
+\section{题意概述}
+
+给定 $N$ 个 Agent。每个 Agent $i$ 有能力值 $Q_i$、输出长度 $O_i$、输入单价 $p_i^{\mathrm{in}}$ 和输出单价 $p_i^{\mathrm{out}}$。需要将所有 Agent 排成一个排列
+\[
+\pi=(\pi_1,\pi_2,\ldots,\pi_N).
+\]
+Agent $\pi_k$ 执行时，输入上下文长度为
+\[
+T_k=L_0+\sum_{h<k}O_{\pi_h},
+\]
+因此总 token 成本为
+\[
+C(\pi)=\sum_{k=1}^{N}
+\left(p_{\pi_k}^{\mathrm{in}}T_k+
+p_{\pi_k}^{\mathrm{out}}O_{\pi_k}\right).
+\]
+
+此外，只有相邻 Agent 会产生协作收益和风险：
+\[
+G(\pi)=\sum_{k=1}^{N-1}S_{\pi_k,\pi_{k+1}},\qquad
+E(\pi)=\sum_{k=1}^{N-1}R_{\pi_k,\pi_{k+1}}.
+\]
+排列还必须满足有向无环图上的先后约束 $u\to v$、每个点的位置区间
+$l_i\le \operatorname{pos}(i)\le r_i$，以及预算约束 $C(\pi)\le B$。
+
+令 $Q=\sum_i Q_i$、$U=Q+100(N-1)$，则 $U$ 与排列无关。合法解的得分为
+\[
+\operatorname{Points}(\pi)=
+100\cdot\frac{Q+G(\pi)}{U}
+\exp\left(-\frac{C(\pi)}{B}\right)
+\exp\left(-0.002E(\pi)\right).
+\]
+这是一个优化题，重点不是求出严格最优解，而是在时限内稳定地产生合法解，并尽可能提高得分。
+
+\section{目标函数变换}
+
+由于 $100/U$ 是常数，且对数函数严格单调递增，最大化原始得分等价于最大化
+\[
+F(\pi)=
+\ln(Q+G(\pi))-\frac{C(\pi)}{B}-0.002E(\pi),
+\tag{1}
+\]
+其中要求 $Q+G(\pi)>0$。这个形式有两个好处：
+\begin{itemize}[nosep]
+  \item 三个影响排序的因素变成加法，便于比较局部操作前后的变化；
+  \item 模拟退火可以直接使用 $\Delta F$ 作为接受概率的依据，避免直接处理多个乘法因子。
+\end{itemize}
+
+注意 $Q$ 是所有 Agent 能力值之和，与排列无关；排列只改变相邻边收益 $G$、相邻边风险 $E$ 和 token 成本 $C$。
+
+\section{Token 成本的结构}
+
+将成本展开：
+\begin{align*}
+C(\pi)
+&=\sum_{k=1}^{N}p_{\pi_k}^{\mathrm{in}}
+\left(L_0+\sum_{h<k}O_{\pi_h}\right)
++\sum_{k=1}^{N}p_{\pi_k}^{\mathrm{out}}O_{\pi_k}\\
+&=L_0\sum_i p_i^{\mathrm{in}}
++\sum_i p_i^{\mathrm{out}}O_i
++\sum_{h<k}O_{\pi_h}p_{\pi_k}^{\mathrm{in}}.
+\end{align*}
+前两项是常数。因此，真正受顺序影响的只有
+\[
+C_{\mathrm{ord}}(\pi)=
+\sum_{h<k}O_{\pi_h}p_{\pi_k}^{\mathrm{in}}.
+\tag{2}
+\]
+
+若把 $x$ 放在 $y$ 前面，这一对点对成本的贡献为
+$O_xp_y^{\mathrm{in}}$；反过来则为
+$O_yp_x^{\mathrm{in}}$。因此，交换二者的相对顺序时，成本变化可以在
+$O(1)$ 时间内计算：
+\[
+\Delta C=
+O_yp_x^{\mathrm{in}}-O_xp_y^{\mathrm{in}},
+\tag{3}
+\]
+这里 $\Delta C$ 表示从 $x$ 在前变为 $y$ 在前的成本变化。
+
+这个 pairwise 结构是后续快速局部搜索的关键。
+
+\section{初始解构造：带约束的贪心}
+
+模拟退火必须从合法解开始。直接随机排列几乎无法满足位置区间、DAG 先后关系和预算，因此先使用拓扑贪心构造可行排列。
+
+\subsection{逐位置选择可执行点}
+
+从位置 $k=1$ 开始，维护：
+\begin{itemize}[nosep]
+  \item \texttt{used[i]}：Agent 是否已经加入排列；
+  \item \texttt{deg[i]}：尚未执行的前驱数量；
+  \item $P$：已经加入排列的输出 token 总数；
+  \item $C_{\mathrm{cur}}$：已经确定部分的实际成本；
+  \item $P_{\mathrm{in}}$：未选择 Agent 的输入单价之和；
+  \item $C_{\mathrm{out}}$：未选择 Agent 的固定输出成本之和。
+\end{itemize}
+
+当前位置 $k$ 的候选点 $x$ 必须同时满足
+\[
+\texttt{used}[x]=0,\qquad \texttt{deg}[x]=0,\qquad
+l_x\le k\le r_x.
+\]
+其中 $\texttt{deg}[x]=0$ 保证所有前驱已经执行。
+
+选择 $x$ 后，它对已经确定部分成本的新增贡献是
+\[
+p_x^{\mathrm{in}}(L_0+P)+p_x^{\mathrm{out}}O_x.
+\]
+同时，$x$ 会排在所有剩余点之前，因此新增的顺序相关成本为
+\[
+\Delta C_{\mathrm{pair}}
+=Pp_x^{\mathrm{in}}+
+O_x\sum_{y\text{ 未选择且 }y\ne x}p_y^{\mathrm{in}}.
+\tag{4}
+\]
+式 (4) 中第一项表示此前所有输出对 $x$ 的输入成本影响，第二项表示 $x$ 的输出对所有未来 Agent 的输入成本影响。
+
+\subsection{预算下界剪枝}
+
+设选择 $x$ 后的输出前缀长度为 $P'=P+O_x$，剩余输入单价之和为
+$P_{\mathrm{in}}'$，剩余固定输出成本为 $C_{\mathrm{out}}'$，当前实际成本为
+$C_{\mathrm{cur}}'$。无论剩余点如何排序，它们的输入上下文长度都至少为
+$L_0+P'$，所以最终成本满足下界
+\[
+C_{\min}\ge
+C_{\mathrm{cur}}'+(L_0+P')P_{\mathrm{in}}'
++C_{\mathrm{out}}'.
+\tag{5}
+\]
+若式 (5) 大于 $B$，该候选选择不可能得到预算合法的完整排列，可以立即剪掉。
+
+\subsection{候选点的启发式优先级}
+
+若当前最后一个点为 $u$，选择 $x$ 会增加相邻协作收益
+$S_{u,x}$ 和风险 $R_{u,x}$。构造阶段使用近似边际评价：
+\[
+\operatorname{value}(x)=
+\ln\frac{Q+G_{\mathrm{cur}}+S_{u,x}}
+{Q+G_{\mathrm{cur}}}
+-0.002R_{u,x}
+-\frac{\Delta C_{\mathrm{pair}}}{B}
++\varepsilon,
+\tag{6}
+\]
+其中 $\varepsilon$ 是很小的随机扰动，用于打破平局并产生不同的初始解。
+第一个位置没有前驱边收益和风险项。
+
+式 (6) 不是完整的全局边际变化：它只估计当前新增边和当前确定的成本影响，尚未考虑未来边界变化。因此它适合作为构造顺序的启发式，而不是最优性判据。
+
+代码中还使用若干轻量的排序策略改变候选点偏好，例如偏向较短输出、较低输入单价或较紧迫的右端点。每次选择后更新拓扑入度，并继续处理下一个位置。
+
+\section{区间与 DAG 可行性检查}
+
+只检查当前点是否 ready、当前位置是否落在区间内还不够：一个看似合法的选择可能让后续点无处可放。因此每次试探选择后，对剩余子问题进行一次更强的可行性剪枝。
+
+对每个未使用点 $v$，初始化
+\[
+e_v=\max(l_v,k_{\mathrm{next}}),\qquad d_v=r_v.
+\]
+在剩余 DAG 的拓扑序上正向传播最早位置：
+\[
+e_v\leftarrow\max(e_v,e_u+1)
+\quad\text{对每条剩余边 }u\to v.
+\tag{7}
+\]
+若 $e_v>d_v$，则必然无解。再按逆拓扑序反向传播最晚位置：
+\[
+d_u\leftarrow\min(d_u,d_v-1)
+\quad\text{对每条剩余边 }u\to v.
+\tag{8}
+\]
+若传播后仍有 $e_v>d_v$，同样剪枝。
+
+随后把每个剩余点视为一个释放时间为 $e_v$、截止时间为 $d_v$ 的单位任务，按 $e_v$ 排序，并使用最早截止时间优先（EDF）检查连续位置能否全部填满：每个位置必须安排一个已经释放的任务，且所选任务的截止位置不能小于当前位置。
+
+该检查同时利用了 DAG 推导出的最早/最晚位置和区间约束，能够过滤大量明显不可能的部分排列。它是一个剪枝条件，不替代最终的完整合法性验证；实际构造仍通过拓扑 ready 集合保证先后关系。
+
+\section{多起点与随机化}
+
+单次贪心很容易受局部选择影响。实现中在构造时间预算内尝试多次生成初始解：
+\begin{itemize}[nosep]
+  \item 使用不同的候选排序策略；
+  \item 候选评价中加入小幅随机噪声；
+  \item 每次构造后进行完整合法性验证；
+  \item 去除完全相同的排列，保留多个结构不同的可行解。
+\end{itemize}
+
+这样做的目的不是单纯增加随机次数，而是为后续局部搜索提供不同的搜索起点。若普通贪心始终无法找到可行解，则使用有时间上限的 DFS 回溯作为兜底：每层只枚举当前 ready 且满足位置区间的点，并使用区间可行性检查和预算下界剪枝。
+
+\section{局部搜索：增量模拟退火}
+
+得到合法初始排列后，使用模拟退火优化式 (1)。每次操作后都必须保持排列、DAG、位置区间和预算合法。
+
+\subsection{邻域操作}
+
+实现采用三类操作：
+\begin{enumerate}[nosep]
+  \item \textbf{相邻交换}：交换 $\pi_i$ 与 $\pi_{i+1}$，适合细粒度调整；
+  \item \textbf{单点插入（relocate）}：取出一个点并插入另一个位置，允许较长距离跳转；
+  \item \textbf{连续块插入}：保持一个短连续块内部顺序不变，将其整体移动到新位置，帮助搜索跨越单点操作难以到达的排列结构。
+\end{enumerate}
+
+\subsection{移动合法性}
+
+以单点 $x=\pi_i$ 向右移动到 $j$ 为例，它会跨过区间
+$\pi_{i+1},\ldots,\pi_j$。需要检查：
+\begin{itemize}[nosep]
+  \item $x$ 的新位置仍在 $[l_x,r_x]$；
+  \item 被跨过的每个点左移一位后仍在自己的位置区间；
+  \item 不存在要求 $x$ 必须位于某个被跨过点之前的边 $x\to y$。
+\end{itemize}
+向左移动时对称处理，并检查被跨过点右移一位后的区间以及边 $y\to x$。
+
+因为移动只改变 $x$ 与被跨过点之间的相对次序，其他点对的相对次序不变，所以只检查被跨过的点即可。连续块移动同理：只需检查块和被跨越区间之间的相对顺序、位置变化及其先后约束。
+
+\subsection{增量更新成本}
+
+单点向右跨过点 $y$ 时，$x$、$y$ 的相对顺序由 $x$ 在前变为 $y$ 在前，因此每个被跨过点贡献
+\[
+\Delta C_{x,y}
+=O_yp_x^{\mathrm{in}}-O_xp_y^{\mathrm{in}}.
+\]
+总变化为
+\[
+\Delta C=\sum_{y=\pi_{i+1}}^{\pi_j}
+\left(O_yp_x^{\mathrm{in}}-O_xp_y^{\mathrm{in}}\right).
+\tag{9}
+\]
+向左移动时使用相反方向的对应表达式。连续块移动时，对块内每个点与被跨越区间内每个点累加相同的 pairwise 变化。
+
+移动后若 $C+\Delta C>B$，直接拒绝。否则更新当前成本，无需重新扫描整个排列计算 token 成本。
+
+\subsection{增量更新收益与风险}
+
+单点插入不会改变被移动点与跨越区间内部的相邻关系，只会改变移动区间两端的连接边。比如 $x$ 从 $[x,a,\ldots,b,y]$ 移到 $[a,\ldots,b,x]$，需要删除
+\[
+(u,x),\ (x,a),\ (b,y)
+\]
+并增加
+\[
+(u,a),\ (b,x),\ (x,y),
+\]
+其中 $u$ 是原位置前驱，$y$ 是新位置后继。于是只需用新旧边权之差更新 $G$ 和 $E$。连续块移动也只改变边界上的常数条边。
+
+因此，一次单点移动的成本计算与跨越距离线性相关，而收益、风险更新为 $O(1)$；块移动的成本计算为块长与跨越长度的乘积，边界更新仍为 $O(1)$。
+
+\subsection{退火接受准则}
+
+设移动前后的目标函数分别为 $F$ 和 $F'$，令
+\[
+\Delta F=F'-F.
+\]
+若 $\Delta F\ge0$，直接接受；否则以概率
+\[
+P(\text{accept})=\exp\left(\frac{\Delta F}{T}\right)
+\tag{10}
+\]
+接受较差解。温度 $T$ 随真实经过时间从 $T_{\mathrm{start}}$ 几何下降到
+$T_{\mathrm{end}}$：
+\[
+T(t)=T_{\mathrm{start}}
+\left(\frac{T_{\mathrm{end}}}{T_{\mathrm{start}}}\right)^{t/t_{\max}}.
+\tag{11}
+\]
+按墙钟时间降温，而不是按成功移动次数降温，可以避免大量非法或被拒绝的操作导致温度长期保持过高。
+
+被接受的状态继续作为当前状态；同时单独记录历史最优解。被拒绝的移动通过执行逆操作恢复排列。最终输出历史最优解，而不是退火结束时的当前状态。
+
+\section{时间分配与工程细节}
+
+总时限为 $5$ 秒，搜索过程需要给输入解析和最终输出留出余量。实现采用以下分配原则：
+\begin{itemize}[nosep]
+  \item 输入完成后再计算剩余时间；
+  \item 初始解构造最多使用约 $3$ 秒，并为局部搜索预留时间；
+  \item 对多个不同初始解执行模拟退火，优先给当前评价最好的起点更多时间；
+  \item 最后保留少量时间用于兜底 DFS、完整验证和输出。
+\end{itemize}
+
+几个实现细节尤其重要：
+\begin{itemize}[nosep]
+  \item 所有候选解在保存前都进行完整验证，避免增量维护中的错误污染最终答案；
+  \item 预算剪枝使用整数类型保存成本，成本上界可达到较大数量级，应使用 64 位整数；
+  \item 收益、风险和对数目标使用浮点数计算；
+  \item 模拟退火只接受满足硬约束的状态，不能用惩罚项代替合法性检查；
+  \item 随机化只影响搜索路径，不影响输出格式和合法性。
+\end{itemize}
+
+\section{复杂度分析}
+
+设 DAG 边数为 $M$。一次完整的区间可行性检查需要对剩余 DAG 做拓扑传播，并进行一次排序，复杂度约为
+\[
+O(N+M+N\log N).
+\]
+贪心构造的每个位置会枚举 ready 候选，并可能触发多次可行性检查，因此其最坏情况开销较高；实际通过时间截止和候选顺序控制搜索规模。
+
+单点 relocate 的合法性与成本增量检查为 $O(d)$，其中 $d$ 是移动距离；收益和风险更新为 $O(1)$。长度为 $b$ 的块跨越 $d$ 个点时，成本和约束检查为 $O(bd)$。每次退火迭代只执行一种局部操作，不重新计算整条排列的目标值。
+
+本题 $N\le500$，矩阵规模为 $O(N^2)$，适合预先存储 $S$、$R$ 和先后关系矩阵。整体搜索由墙钟时间限制，而不是依赖一个固定的大迭代次数。
+
+\section{总结}
+
+本题的核心是把硬约束处理和得分优化分开：
+\begin{enumerate}[nosep]
+  \item 通过拓扑贪心、区间传播和预算下界，构造合法初始排列；
+  \item 通过多起点和随机扰动，降低单次贪心陷入差结构的风险；
+  \item 利用成本的 pairwise 结构，对 relocate 和 block relocate 做增量计算；
+  \item 使用模拟退火在协作收益、传播风险和 token 成本之间寻找更好的折中；
+  \item 始终保留并最终验证历史最优合法解。
+\end{enumerate}
+
+这是一套面向时限的工程化启发式方案，不保证全局最优。其主要价值在于：每次搜索都围绕合法解进行，昂贵的全量计算被局部增量更新替代，并通过多起点与退火提高解的质量和稳定性。
+
+\vspace{1em}
+\noindent\textbf{参考实现：}
+\url{https://github.com/KenoChou/c-f/blob/main/workair_v11.cpp}
+
+\noindent\textbf{题目链接：}
+\url{https://codeforces.com/contest/2291/problem/A}
+
+\end{document}
